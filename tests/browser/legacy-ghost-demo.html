@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>旧版排班墙 · 幽灵浮层复演（对照样例）</title>
+<style>
+  body { font: 14px/1.6 "PingFang SC", "Microsoft YaHei", sans-serif; background: #20242c; color: #eee; margin: 24px; }
+  .note { background: #3a2d2d; border: 1px solid #8a5a5a; border-radius: 8px; padding: 12px 16px; max-width: 880px; }
+  .grid { display: flex; gap: 14px; margin-top: 18px; }
+  .room { width: 220px; height: 260px; border: 1px solid #666; border-radius: 8px; padding: 10px; position: relative; }
+  .room h4 { margin: 0 0 8px; color: #aaa; }
+  .legacy-card { background: #4a6fa5; border-radius: 8px; padding: 10px; margin-bottom: 8px; cursor: move; }
+  .ghost { position: fixed; z-index: 99; opacity: .55; background: #6fa5ff; padding: 10px; border-radius: 8px; pointer-events: none; }
+  .ph { position: absolute; border: 2px dashed #ffd479; border-radius: 8px; width: 190px; height: 42px; }
+  .hl { position: absolute; border: 2px solid #ffd479; border-radius: 8px; width: 190px; height: 58px; }
+  button { margin: 4px 6px 0 0; padding: 6px 12px; border-radius: 6px; }
+  #log { color: #ffb4b4; font-size: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+  <h2>旧版排班墙（原生 HTML5 拖拽 + 全量快照）—— 缺陷复演</h2>
+  <div class="note">
+    操作：拖动卡片中途<b>切窗失焦</b>、按 <b>Backspace</b>、或<b>拖出房间边界外松手</b>。<br/>
+    旧版只在 <code>drop</code> 事件里清理拖影/虚框/高亮，上述路径不触发 drop，
+    于是半透明拖影与占位虚框僵在屏幕中央成为<b>幽灵浮层</b>；连撤几步还会因全量快照错位互相打架。
+    本页故意保留这些缺陷，作为新系统零残影的对照。
+  </div>
+  <p>
+    <button onclick="simulateBlur()">复演：拖拽中失焦</button>
+    <button onclick="simulateBackspace()">复演：Backspace 取消</button>
+    <button onclick="simulateOutOfBounds()">复演：拖出边界松手</button>
+    <button onclick="countGhosts()">清点幽灵浮层</button>
+    <button onclick="location.reload()">刷新清场</button>
+  </p>
+  <div id="log"></div>
+  <div class="grid">
+    <div class="room" id="room1"><h4>01 号手术间</h4>
+      <div class="legacy-card" draggable="true">C001 阑尾切除术</div>
+      <div class="legacy-card" draggable="true">C002 胆囊切除术</div>
+    </div>
+    <div class="room" id="room2"><h4>02 号手术间</h4>
+      <div class="legacy-card" draggable="true">C003 疝修补术</div>
+    </div>
+  </div>
+<script>
+  const logEl = document.getElementById('log');
+  const log = (m) => { logEl.textContent += m + '\n'; };
+  // 旧版做法：dragstart 创建浮层，但只在 drop 里销毁 —— 取消/失焦路径漏清理
+  document.querySelectorAll('.legacy-card').forEach((card) => {
+    card.addEventListener('dragstart', (e) => {
+      const ghost = document.createElement('div');
+      ghost.className = 'ghost';
+      ghost.id = 'ghost-' + Math.random().toString(36).slice(2);
+      ghost.textContent = '拖影：' + card.textContent;
+      ghost.style.left = e.clientX + 'px';
+      ghost.style.top = e.clientY + 'px';
+      document.body.appendChild(ghost);
+      const room = card.closest('.room');
+      const ph = document.createElement('div');
+      ph.className = 'ph';
+      ph.style.top = '60px';
+      room.appendChild(ph);
+      const hl = document.createElement('div');
+      hl.className = 'hl';
+      hl.style.top = '110px';
+      room.appendChild(hl);
+      e.dataTransfer.setData('text/plain', card.textContent);
+    });
+    // 注意：没有 dragend / dragleave 的兜底销毁 —— 这正是缺陷根源
+  });
+  document.querySelectorAll('.room').forEach((room) => {
+    room.addEventListener('dragover', (e) => e.preventDefault());
+    room.addEventListener('drop', () => {
+      // 旧版只有正常 drop 才清理
+      document.querySelectorAll('.ghost,.ph,.hl').forEach((n) => n.remove());
+      log('正常 drop：浮层被清理（仅此路径可靠）');
+    });
+  });
+  function spawnGhost(label) {
+    const g = document.createElement('div');
+    g.className = 'ghost';
+    g.textContent = label;
+    g.style.left = '46%';
+    g.style.top = '48%';
+    document.body.appendChild(g);
+    const ph = document.createElement('div');
+    ph.className = 'ph';
+    ph.style.left = '46%';
+    ph.style.top = '52%';
+    document.body.appendChild(ph);
+  }
+  function simulateBlur() { spawnGhost('幽灵拖影（失焦残留）'); log('失焦：无 drop 事件，拖影+虚框残留 ❌'); }
+  function simulateBackspace() { spawnGhost('幽灵拖影（Backspace 残留）'); log('Backspace：取消路径未接清理 ❌'); }
+  function simulateOutOfBounds() { spawnGhost('幽灵拖影（越界残留）'); log('越界松手：目标非房间，drop 不触发 ❌'); }
+  function countGhosts() {
+    const n = document.querySelectorAll('.ghost,.ph,.hl').length;
+    log('当前僵留浮层节点数：' + n + (n ? ' —— 均为幽灵' : '（已清场）'));
+  }
+</script>
+</body>
+</html>

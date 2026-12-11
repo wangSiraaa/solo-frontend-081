@@ -1,0 +1,13 @@
+{
+  "name": "or-scheduling-wall",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "本机手术室排班调台与器械核销系统（零依赖、零构建，仓内不含任何构建产物）",
+  "scripts": {
+    "start": "node server/server.mjs",
+    "test:node": "node --test tests/node/",
+    "test:browser": "node tests/browser/run-headless.mjs"
+  },
+  "engines": { "node": ">=18" }
+}

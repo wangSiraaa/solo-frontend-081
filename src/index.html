@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>手术室排班调台 · 器械核销（本机）</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>外科手术中心 · 本机排班调台系统</h1>
+    <span id="home-meta" class="meta"></span>
+    <button class="nav-btn" id="nav-home" data-nav="home">当日手术表</button>
+    <button class="nav-btn" id="nav-wall" data-nav="wall">排班墙</button>
+    <button class="nav-btn" id="nav-verify" data-nav="verify">器械核销端</button>
+  </header>
+  <main id="view-root">
+    <p id="loading">启动中…</p>
+  </main>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

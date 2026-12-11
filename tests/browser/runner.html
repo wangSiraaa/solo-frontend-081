@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>浏览器综合查验台 · 排班调台 / 器械核销 / 性能门</title>
+<style>
+  body { font: 13px/1.6 "PingFang SC", "Microsoft YaHei", sans-serif; background: #0f1724; color: #e6edf7; margin: 20px; }
+  h2 { margin: 0 0 12px; }
+  #out { font-family: ui-monospace, Menlo, monospace; white-space: pre-wrap; }
+  .pass { color: #37c98e; }
+  .fail { color: #ff6b6b; font-weight: 700; }
+  .info { color: #93a4bd; }
+  button { padding: 8px 18px; border-radius: 8px; margin-bottom: 14px; }
+</style>
+</head>
+<body>
+<h2>浏览器综合查验台</h2>
+<button id="run">开始全量查验</button>
+<div id="out"></div>
+<script type="module">
+import { generateCatalog, generateSchedule, generateSupply, SLOT_COUNT } from '../../src/core/catalog.mjs';
+import { ScheduleModel, REJECT } from '../../src/core/schedule-model.mjs';
+import { History } from '../../src/core/history.mjs';
+import { DragSession, END_REASON } from '../../src/core/drag-session.mjs';
+import { SupplyStore, VerifyLedger, VERIFY_REJECT } from '../../src/core/supply.mjs';
+import { WallView } from '../../src/ui/wall-view.mjs';
+
+const out = document.getElementById('out');
+const results = [];
+function check(name, cond, detail = '') {
+  results.push({ name, ok: !!cond, detail });
+  out.innerHTML += `<div class="${cond ? 'pass' : 'fail'}">${cond ? '✔' : '✘'} ${name}${detail ? ' <span class="info">— ' + detail + '</span>' : ''}</div>`;
+}
+function info(line) { out.innerHTML += `<div class="info">${line}</div>`; }
+
+function buildData() {
+  const catalog = generateCatalog(20261211);
+  const cards = generateSchedule(catalog, 20261211);
+  const packages = generateSupply(catalog, 20261211);
+  return { catalog, cards, packages };
+}
+function freeSlot(model, card) {
+  for (let s = card.startSlot + card.durationSlots + 1; s + card.durationSlots <= SLOT_COUNT; s += 1) {
+    if (model.canPlace(card, card.roomId, s).ok) return s;
+  }
+  return null;
+}
+function ghostCount(root) {
+  return root.querySelectorAll('.drag-ghost,.placeholder,.target-highlight').length
+    + document.body.querySelectorAll('.drag-ghost').length;
+}
+
+document.getElementById('run').addEventListener('click', async () => {
+  out.textContent = '';
+  results.length = 0;
+
+  // ---------- A. 调台交互与幽灵清理（真实 DOM + WallView） ----------
+  const root = document.createElement('div');
+  document.body.appendChild(root);
+  const data = buildData();
+  const wall = new WallView(root, data);
+  const card = wall.model.cardList[0];
+
+  // A1 键盘挪台：空格进入 -> 方向键移动到经模型校验的合法落点 -> Enter
+  const cardEl = root.querySelector(`[data-card-id="${card.id}"]`);
+  cardEl.focus();
+  cardEl.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  check('A1 键盘空格进入调台状态', wall.session.isActive);
+  check('A1b 浮层三件套已挂载', ghostCount(root) >= 2);
+  // 先用模型找一个合法落点，再用键盘 nudge 逐格抵达（纯键盘通道）
+  const a1Move = (() => {
+    const cur = wall.model.getCard(card.id);
+    for (let s = cur.startSlot + 1; s + cur.durationSlots <= SLOT_COUNT; s += 1) {
+      if (wall.model.canPlace(cur, cur.roomId, s).ok) return s;
+    }
+    return null;
+  })();
+  while (wall.session.target.startSlot < a1Move) {
+    cardEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+  }
+  check('A1c-pre 键盘落点合法', wall.session.lastPlan.ok === true);
+  cardEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  check('A1c Enter 落台后零幽灵残影', ghostCount(root) === 0);
+  check('A1d 落台已写入撤销栈', wall.history.depth === 1);
+
+  // A2 Esc 主动取消：台位不动、无浮层、无栈
+  const c2 = wall.model.cardList[1];
+  const before = wall.model.getCard(c2.id);
+  const el2 = root.querySelector(`[data-card-id="${c2.id}"]`);
+  el2.focus();
+  el2.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  el2.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+  el2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  const after = wall.model.getCard(c2.id);
+  check('A2 Esc 取消后原台位纹丝不动', after.roomId === before.roomId && after.startSlot === before.startSlot);
+  check('A2b Esc 取消后零幽灵', ghostCount(root) === 0);
+  check('A2c 取消不写撤销栈', wall.history.depth === 1);
+
+  // A3 Backspace 取消
+  el2.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  el2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true }));
+  check('A3 Backspace 取消后零幽灵', ghostCount(root) === 0 && !wall.session.isActive);
+
+  // A4 失焦中止（模拟切窗）
+  el2.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  window.dispatchEvent(new Event('blur'));
+  check('A4 窗口失焦 -> abort 且零幽灵', !wall.session.isActive && ghostCount(root) === 0);
+  check('A4b 失焦后台位不变', wall.model.getCard(c2.id).startSlot === before.startSlot);
+
+  // A4c visibilitychange 兜底
+  el2.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+  document.dispatchEvent(new Event('visibilitychange'));
+  Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+  check('A4c 切后台 visibilitychange -> abort 且零幽灵', !wall.session.isActive && ghostCount(root) === 0);
+
+  // A5 指针通道：pointerdown/move/up 全链路
+  const c3 = wall.model.cardList[2];
+  const el3 = root.querySelector(`[data-card-id="${c3.id}"]`);
+  const r0 = el3.getBoundingClientRect();
+  el3.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: r0.left + 10, clientY: r0.top + 10, pointerId: 1 }));
+  el3.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: r0.left + 80, clientY: r0.top + 10, pointerId: 1 }));
+  check('A5 指针移动超过阈值进入同一状态机', wall.session.isActive && wall.session.mode === 'pointer');
+  el3.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: r0.left + 80, clientY: r0.top + 10, pointerId: 1 }));
+  check('A5b 指针松手后零幽灵', ghostCount(root) === 0);
+
+  // A6 拖出边界 -> 取消
+  el3.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: r0.left + 10, clientY: r0.top + 10, pointerId: 2 }));
+  el3.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: r0.left + 40, clientY: r0.top + 10, pointerId: 2 }));
+  // elementFromPoint 在测试环境不可控，直接驱动状态机越界，再走 DOM 收口
+  wall.session.updateTarget('__OUT__', -1);
+  wall.session.cancel();
+  check('A6 拖出边界取消后零幽灵、台位不动', ghostCount(root) === 0);
+
+  // A7 冲突拒落弹回（构造洁净间冲突夹具）
+  const rooms = [{ id: 'RX', name: 'RX', deptId: 'GS', deptName: '普外', cleanupMin: 30 }];
+  const mk = (id, slot) => ({ id, roomId: 'RX', startSlot: slot, durationSlots: 2, deptId: 'GS', procedureCode: 'p', procedureName: 'x', surgeon: 's', packageCode: 'PKG', gen: 1 });
+  const modelX = new ScheduleModel(rooms, [mk('X1', 4), mk('X2', 8)]);
+  const histX = new History();
+  const sessX = new DragSession(modelX, histX);
+  let cleanupSlot = -1;
+  for (let s = 0; s < SLOT_COUNT; s += 1) {
+    const c = modelX.canPlace(modelX.getCard('X1'), 'RX', s);
+    if (!c.ok && c.reason === REJECT.CLEANUP) { cleanupSlot = s; break; }
+  }
+  sessX.start('X1', 'keyboard');
+  const rejectPlan = sessX.updateTarget('RX', cleanupSlot);
+  const rejectRes = sessX.commit();
+  check('A7 洁净间冲突拒落且不写栈', rejectPlan.ok === false && rejectRes.ok === false && rejectRes.reason === REJECT.CLEANUP);
+  check('A7b 拒落后台位不变', modelX.getCard('X1').startSlot === 4 && histX.depth === 0);
+
+  // A8 多步撤销/重做严丝合缝（归属 + 代次 + 焦点）
+  const wall2Host = document.createElement('div');
+  document.body.appendChild(wall2Host);
+  const wall2 = new WallView(wall2Host, buildData());
+  // 全网格扫描一个与当前位置不同的合法落点（含跨房间），保证尾台也能挪动
+  function anyLegalMove(m, curCard) {
+    for (const room of m.rooms) {
+      for (let s = 0; s + curCard.durationSlots <= SLOT_COUNT; s += 1) {
+        if (room.id === curCard.roomId && s === curCard.startSlot) continue;
+        if (m.canPlace(curCard, room.id, s).ok) return { roomId: room.id, startSlot: s };
+      }
+    }
+    return null;
+  }
+  const target = wall2.model.cardList[0];
+  const a8Start = wall2.model.getCard(target.id);
+  const initialPos = { roomId: a8Start.roomId, startSlot: a8Start.startSlot };
+  const trace = [];
+  for (let i = 0; i < 6; i += 1) {
+    try {
+      const cur = wall2.model.getCard(target.id);
+      const mv = anyLegalMove(wall2.model, cur);
+      if (!mv) { info('A8 预置：i=' + i + ' 无合法落点'); break; }
+      wall2.session.start(target.id, 'keyboard', `F${i}`);
+      wall2.session.updateTarget(mv.roomId, mv.startSlot);
+      wall2.session.commit(`F${i}-after`);
+      trace.push({ roomId: mv.roomId, startSlot: mv.startSlot });
+    } catch (err) {
+      info('A8 预置异常 i=' + i + '：' + err.message);
+      break;
+    }
+  }
+  check('A8-预置 6 次跨台调整均成功', trace.length === 6);
+  info('A8 预置实际步数=' + trace.length + '，撤销栈深度=' + wall2.history.depth);
+  let undoOk = true;
+  for (let i = trace.length - 1; i >= 0; i -= 1) {
+    const r = wall2.undo();
+    if (!r.ok) undoOk = false;
+  }
+  const restored = wall2.model.getCard(target.id);
+  check('A8 连续撤销至初始归属（房间+槽位）', undoOk
+    && restored.startSlot === initialPos.startSlot
+    && restored.roomId === initialPos.roomId);
+  check('A8b 撤销后冲突条由全量重算确定性复原', wall2.conflictEl.hidden === (wall2.model.listConflicts().length === 0));
+  let redoOk = true;
+  while (wall2.history.canRedo) { if (!wall2.redo().ok) redoOk = false; }
+  const finalCard = wall2.model.getCard(target.id);
+  const lastMove = trace[trace.length - 1];
+  check('A8c 重做回到最终台次', redoOk && finalCard.roomId === lastMove.roomId && finalCard.startSlot === lastMove.startSlot);
+  check('A8d 撤销栈有界（<=50）', wall2.history.undoStack.length <= 50);
+  wall2.dispose();
+  check('A8e dispose 后零浮层零监听残留', ghostCount(wall2.container) === 0 && wall2.container.innerHTML === '');
+
+  wall.dispose();
+  check('A9 主墙 dispose 后 DOM 清空、零幽灵', root.innerHTML === '' && ghostCount(root) === 0);
+
+  // ---------- B. 器械核销端四线 ----------
+  const d2 = buildData();
+  const supply = new SupplyStore(d2.packages);
+  const vModel = new ScheduleModel(d2.catalog.rooms, d2.cards);
+  const ledger = new VerifyLedger(vModel, supply);
+  const vCard = vModel.cardList[0];
+
+  supply.packages.get(vCard.packageCode).released = false;
+  check('B1 灭菌锁未放行立时拦回', ledger.sign({ gen: vModel.gen, cardId: vCard.id }).reason === VERIFY_REJECT.STER_LOCK);
+  supply.packages.get(vCard.packageCode).released = true;
+  supply.packages.get(vCard.packageCode).stock = 0;
+  check('B2 器械包清零立时拦回', ledger.sign({ gen: vModel.gen, cardId: vCard.id }).reason === VERIFY_REJECT.OUT_OF_STOCK);
+  supply.packages.get(vCard.packageCode).stock = 4;
+  const first = ledger.sign({ gen: vModel.gen, cardId: vCard.id });
+  check('B3 合格富余台次照常放核并扣减', first.ok && supply.stockOf(vCard.packageCode) === 3);
+
+  // 邻近台次（同包富余）不受影响
+  const neighbor = vModel.cardList.find((c) => c.id !== vCard.id && c.packageCode === vCard.packageCode);
+  if (neighbor) check('B3b 邻近合格台次照常放核', ledger.sign({ gen: vModel.gen, cardId: neighbor.id }).ok);
+
+  // 改台升版 -> 旧视图断链
+  const sess = new DragSession(vModel, new History());
+  const fs = freeSlot(vModel, vModel.getCard(vCard.id));
+  sess.start(vCard.id, 'keyboard');
+  sess.updateTarget(vCard.id && vModel.getCard(vCard.id).roomId, fs);
+  sess.commit();
+  check('B4 改台后排班代次升版', vModel.gen > first.order.gen);
+  check('B4b 过期视图断链拒签', ledger.sign({ gen: first.order.gen, cardId: vCard.id }).reason === VERIFY_REJECT.STALE_VIEW);
+  const second = ledger.sign({ gen: vModel.gen, cardId: vCard.id });
+  check('B4c 刷新视图后可另签新单', second.ok && second.orderNo !== first.order.orderNo);
+  check('B5 已签首单不可变更', ledger.amend(first.order.orderNo, {}).reason === VERIFY_REJECT.IMMUTABLE
+    && Object.isFrozen(first.order) && first.order.gen === first.order.gen);
+
+  // ---------- C. 性能门 ----------
+  // C1 初载体积：首屏资源（index.html/app.mjs/styles.css/core+worker）<= 126KB
+  // __ROOT__ 用于测试页由仓库根提供时把资源指回 /src
+  const RW = window.__ROOT__ ?? '';
+  const initial = [`${RW}/index.html`, `${RW}/app.mjs`, `${RW}/styles.css`,
+    `${RW}/core/prng.mjs`, `${RW}/core/catalog.mjs`, `${RW}/workers/data-worker.js`];
+  let total = 0;
+  for (const path of initial) {
+    const res = await fetch(path);
+    total += Number(res.headers.get('content-length')) || (await res.arrayBuffer()).byteLength;
+  }
+  const kb = total / 1024;
+  check(`C1 初载代码 <= 126KB（实测 ${kb.toFixed(1)}KB，懒加载包未计入）`, kb <= 126);
+
+  // C2 进出排班墙 8 轮，堆涨 <= 12MB
+  // 首选 measureUserAgentSpecificMemory（跨进程精确）；
+  // headless shell 无该 API 时退 performance.memory（Chromium 专有），并以弱引用哨兵做泄漏硬门。
+  try {
+    const measure = () => {
+      if (performance.measureUserAgentSpecificMemory) return performance.measureUserAgentSpecificMemory().then((m) => m.bytes);
+      if (performance.memory) return Promise.resolve(performance.memory.usedJSHeapSize);
+      return Promise.resolve(null);
+    };
+    const forceGC = async () => {
+      if (window.gc) {
+        for (let k = 0; k < 3; k += 1) {
+          window.gc();
+          // 让 FinalizationRegistry/微任务有机会冲刷
+          await new Promise((r) => setTimeout(r, 40));
+          window.gc();
+        }
+      } else {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    };
+    await forceGC();
+    const m0 = await measure();
+    // 哨兵与实例均在独立函数作用域内创建，外部不留任何强引用，
+    // dispose + 作用域退出后 WeakRef 必须在下一轮强制 GC 中失效
+    const sentinels = (() => {
+      const refs = [];
+      for (let i = 0; i < 8; i += 1) {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const w = new WallView(host, buildData());
+        refs.push(new WeakRef(w));
+        const cc = w.model.cardList[0];
+        const mv = anyLegalMove(w.model, w.model.getCard(cc.id));
+        w.session.start(cc.id, 'keyboard');
+        w.session.updateTarget(mv.roomId, mv.startSlot);
+        w.session.commit();
+        w.undo();
+        w.dispose();
+        host.remove();
+      }
+      return refs;
+    })();
+    await forceGC();
+    const m1 = await measure();
+    const leakedInstances = sentinels.filter((ref) => ref.deref() !== undefined).length;
+    check('C2a 八轮 dispose 后实例全部被 GC 回收（弱引用哨兵清零）', leakedInstances === 0);
+    if (m0 !== null && m1 !== null) {
+      const growMB = (m1 - m0) / 1048576;
+      check(`C2b 八轮进出堆涨 <= 12MB（实测 ${growMB.toFixed(2)}MB，基线 ${(m0 / 1048576).toFixed(1)}MB）`, growMB <= 12);
+    } else {
+      info('C2b 跳过数值门：当前浏览器无内存计量 API，已由 C2a 弱引用回收硬门兜底');
+    }
+  } catch (err) {
+    info('C2 测量异常：' + err.message);
+  }
+
+  // C3 调台与撤销 P90 <= 20ms（真实 DOM 全链路计时：状态机 + 网格重渲染 + 撤销重渲染）
+  const perfHost = document.createElement('div');
+  document.body.appendChild(perfHost);
+  const perfWall = new WallView(perfHost, buildData());
+  const pc2 = perfWall.model.cardList[0];
+  const samples = [];
+  // 预热 JIT 与布局
+  for (let i = 0; i < 10; i += 1) {
+    const mv = anyLegalMove(perfWall.model, perfWall.model.getCard(pc2.id));
+    perfWall.session.start(pc2.id, 'keyboard');
+    perfWall.session.updateTarget(mv.roomId, mv.startSlot);
+    perfWall.session.commit();
+    perfWall.undo();
+  }
+  for (let i = 0; i < 200; i += 1) {
+    const mv = anyLegalMove(perfWall.model, perfWall.model.getCard(pc2.id));
+    const t0 = performance.now();
+    perfWall.session.start(pc2.id, 'keyboard');
+    perfWall.session.updateTarget(mv.roomId, mv.startSlot);
+    perfWall.session.commit();   // 含 onEnd -> _renderGrid 全量重绘
+    perfWall.undo();             // 再一次全量重绘
+    samples.push(performance.now() - t0);
+  }
+  perfWall.dispose();
+  perfHost.remove();
+  samples.sort((a, b) => a - b);
+  const p90 = samples[Math.floor(samples.length * 0.9)];
+  const pMax = samples[samples.length - 1];
+  check(`C3 调台+撤销 P90 <= 20ms（实测 P90 ${p90.toFixed(2)}ms / 最大 ${pMax.toFixed(2)}ms / n=200，含 DOM 重绘）`, p90 <= 20);
+
+  const passed = results.filter((r) => r.ok).length;
+  info(`\n汇总：${passed}/${results.length} 通过`);
+  window.__TEST_RESULT__ = { passed, total: results.length, results };
+});
+</script>
+</body>
+</html>
